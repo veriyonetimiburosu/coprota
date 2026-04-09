@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Rota Haritası</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+<style>
+#map { height: 90vh; }
+#panel {
+  padding: 10px;
+}
+</style>
+</head>
+
+<body>
+
+<div id="panel">
+  <select id="rotaSec">
+    <option value="all">Tüm Rotalar</option>
+  </select>
+  <label style="margin-left: 12px;">
+    <input type="checkbox" id="konteynerToggle" checked />
+    Konteynerler
+  </label>
+  <span id="rotaBilgi" style="margin-left: 12px; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; font-size: 14px;"></span>
+</div>
+
+<div id="map"></div>
+
+<script>
+var map = L.map('map').setView([40.2, 29.0], 12);
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+var geojsonData;
+var layerGroup = L.layerGroup().addTo(map);
+var konteynerLayer = L.layerGroup().addTo(map);
+var featuresById = new Map();
+
+// GeoJSON yükle
+function fetchFirstAvailable(urls) {
+  return urls.reduce((p, url) => {
+    return p.catch(() => fetch(url).then(r => {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }));
+  }, Promise.reject());
+}
+
+fetchFirstAvailable(['rota.geojson', 'coprota.geojson'])
+.then(data => {
+  geojsonData = data;
+
+  // Mesafeye göre (azalan) rota listesi: properties.id + properties.mesafe
+  let routes = data.features
+    .map(f => {
+      let p = f && f.properties ? f.properties : {};
+      let id = p.id;
+      let mesafe = Number(p.mesafe);
+      return {
+        id,
+        mesafe: Number.isFinite(mesafe) ? mesafe : null
+      };
+    })
+    .filter(r => r.id);
+
+  // hızlı seçim için feature index'i
+  featuresById.clear();
+  (data.features || []).forEach(f => {
+    let id = f && f.properties ? f.properties.id : null;
+    if (id != null) featuresById.set(String(id), f);
+  });
+
+  // Aynı id birden fazla kez gelirse en büyük mesafeyi al
+  let byId = new Map();
+  routes.forEach(r => {
+    let prev = byId.get(r.id);
+    if (!prev) byId.set(r.id, r);
+    else {
+      let prevM = prev.mesafe ?? -Infinity;
+      let curM = r.mesafe ?? -Infinity;
+      if (curM > prevM) byId.set(r.id, r);
+    }
+  });
+
+  let rotaList = [...byId.values()].sort((a, b) => {
+    let am = a.mesafe ?? -Infinity;
+    let bm = b.mesafe ?? -Infinity;
+    return bm - am; // azalan
+  });
+
+  let select = document.getElementById("rotaSec");
+  // mevcut seçenekleri temizle, "all" kalsın
+  select.innerHTML = '<option value="all">Tüm Rotalar</option>';
+
+  rotaList.forEach(r => {
+    let opt = document.createElement("option");
+    opt.value = r.id;
+    opt.text = r.mesafe == null ? `${r.id}` : `${r.id} (${r.mesafe.toFixed(2)})`;
+    select.appendChild(opt);
+  });
+
+  setRotaBilgi(null);
+  drawMap(data.features);
+})
+.catch(err => {
+  console.error("GeoJSON yüklenemedi:", err);
+  alert("GeoJSON yüklenemedi. Büyük ihtimalle sayfayı file:// ile açıyorsun.\n\nÇözüm: coprotaweb klasöründe bir sunucu başlatıp http://localhost üzerinden aç.\nDetay: console'a bak.");
+});
+
+function setRotaBilgi(props) {
+  var el = document.getElementById("rotaBilgi");
+  if (!el) return;
+  if (!props) {
+    el.textContent = "";
+    return;
+  }
+  var id = props.id ?? "";
+  var rota = props.rota ?? "";
+  var gun = props.gun_tr ?? props.gun_en ?? "";
+  var mesafe = props.mesafe ?? "";
+  el.textContent = `Seçili: ${id}${rota ? " - " + rota : ""}${gun ? " | " + gun : ""}${mesafe !== "" ? " | mesafe: " + mesafe : ""}`;
+}
+
+function rotaPopupHtml(props) {
+  var id = props.id ?? "";
+  var rota = props.rota ?? "";
+  var gun = props.gun_tr ?? props.gun_en ?? "";
+  var mesafe = props.mesafe ?? "";
+  var uzunluk = props.Uzunluk ?? "";
+  var html =
+    "<div><b>ID:</b> " + id + "</div>" +
+    (rota ? "<div><b>Rota:</b> " + rota + "</div>" : "") +
+    (gun ? "<div><b>Gün:</b> " + gun + "</div>" : "") +
+    (mesafe !== "" ? "<div><b>Mesafe:</b> " + mesafe + "</div>" : "") +
+    (uzunluk !== "" ? "<div><b>Uzunluk:</b> " + uzunluk + "</div>" : "");
+  return html;
+}
+
+function selectRouteById(id) {
+  var select = document.getElementById("rotaSec");
+  if (select) select.value = String(id);
+  if (!geojsonData || !geojsonData.features) return;
+  var filtered = geojsonData.features.filter(f => f.properties && String(f.properties.id) === String(id));
+  drawMap(filtered);
+}
+
+// Konteyner GeoJSON yükle
+fetch('konteynersayisi.geojson')
+  .then(res => {
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+  })
+  .then(data => {
+    konteynerLayer.clearLayers();
+
+    L.geoJSON(data, {
+      pointToLayer: function (feature, latlng) {
+        return L.circleMarker(latlng, {
+          radius: 5,
+          color: "#d97706",
+          weight: 1,
+          fillColor: "#f59e0b",
+          fillOpacity: 0.85
+        });
+      },
+      onEachFeature: function (feature, layer) {
+        var p = (feature && feature.properties) ? feature.properties : {};
+        var mahalle = p["MAHALLE"] ?? "";
+        var toplam = p["TOPLAM"] ?? "";
+        var yerAlti = p["YERALTI KONTEYNER"] ?? "";
+        var k770 = p["770 LT KONTEYNER"] ?? "";
+        var k400 = p["400 LT KONTEYNER"] ?? "";
+        var plastik = p["PLASTİK"] ?? "";
+        var gun = p["HAFTALIK ALIM GÜNLERİ"] ?? "";
+
+        var html =
+          "<div><b>Mahalle:</b> " + mahalle + "</div>" +
+          "<div><b>Toplam:</b> " + toplam + "</div>" +
+          "<div><b>Yeraltı:</b> " + yerAlti + "</div>" +
+          "<div><b>770 LT:</b> " + k770 + "</div>" +
+          "<div><b>400 LT:</b> " + k400 + "</div>" +
+          "<div><b>Plastik:</b> " + plastik + "</div>" +
+          "<div><b>Haftalık alım günleri:</b> " + gun + "</div>";
+
+        layer.bindPopup(html);
+      }
+    }).addTo(konteynerLayer);
+  })
+  .catch(err => {
+    console.error("konteynersayisi.geojson yüklenemedi:", err);
+  });
+
+document.getElementById("konteynerToggle").addEventListener("change", function (e) {
+  if (e.target.checked) {
+    map.addLayer(konteynerLayer);
+  } else {
+    map.removeLayer(konteynerLayer);
+  }
+});
+
+// haritaya çiz
+function drawMap(features){
+  layerGroup.clearLayers();
+  let layer = L.geoJSON(features, {
+    style: { color: "blue", weight: 3 },
+    onEachFeature: function (feature, layer) {
+      var p = (feature && feature.properties) ? feature.properties : {};
+      layer.bindPopup(rotaPopupHtml(p));
+      layer.on("click", function () {
+        if (p && p.id != null) {
+          setRotaBilgi(p);
+          // tüm rotalar görünürken tıklayınca seçime düşür
+          if (document.getElementById("rotaSec").value === "all") {
+            selectRouteById(p.id);
+          }
+        }
+      });
+    }
+  }).addTo(layerGroup);
+
+  try {
+    if (features && features.length) {
+      map.fitBounds(layer.getBounds(), { padding: [20, 20] });
+    }
+  } catch (_) {}
+}
+
+// filtreleme
+document.getElementById("rotaSec").addEventListener("change", function(e){
+  let val = e.target.value;
+
+  if(val === "all"){
+    setRotaBilgi(null);
+    drawMap(geojsonData.features);
+  } else {
+    let filtered = geojsonData.features.filter(f => f.properties && String(f.properties.id) === String(val));
+    let f0 = filtered && filtered[0] ? filtered[0] : null;
+    setRotaBilgi(f0 && f0.properties ? f0.properties : null);
+    drawMap(filtered);
+  }
+});
+
+</script>
+
+</body>
+</html>
